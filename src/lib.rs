@@ -1,240 +1,293 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! SigmaOS-systemd-sysctl: systemd sysctl component model.
+//! SigmaOS-systemd-sysctl: sysctl.conf / sysctl.d management.
 //!
-//! Real implementation: sysctls, events, validation, deterministic storage.
-//! Replaces the placeholder stub.
+//! Parses systemd-sysctl format (`key = value`, `#` comments, blank
+//! lines), persists settings in a drop-in file, and applies them with
+//! the real `sysctl` binary (`-p` for a file, `--system` for all).
 
 use std::collections::BTreeMap;
-use std::fmt;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 
+/// One `key = value` directive.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Sysctl {
-    pub id: String,
-    pub name: String,
-    pub kind: String,
-    pub detail: String,
+pub struct SysctlEntry {
+    pub key: String,
+    pub value: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Event {
-    pub id: String,
-    pub subject: String,
-    pub detail: String,
-    pub timestamp: u64,
-}
-
-#[derive(Debug)]
-pub enum SystemdSysctlError {
-    EmptySysctlName,
-    DuplicateSysctl(String),
-    EmptyEventSubject,
-    Io(std::io::Error),
-    CorruptLine(usize),
-}
-
-impl fmt::Display for SystemdSysctlError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::EmptySysctlName => write!(f, "sysctl name must not be empty"),
-            Self::DuplicateSysctl(id) => write!(f, "duplicate sysctl {:?}", id),
-            Self::EmptyEventSubject => write!(f, "event subject must not be empty"),
-            Self::Io(e) => write!(f, "io error: {e}"),
-            Self::CorruptLine(n) => write!(f, "corrupt store line {n}"),
+/// Parse sysctl.conf-format text. Lines may be `key = value`,
+/// `key=value`, comments (`#`) and blanks. A line with no `=` and not
+/// a comment is an error (real sysctl rejects it too).
+pub fn parse_conf(text: &str) -> Result<Vec<SysctlEntry>, String> {
+    let mut out = Vec::new();
+    for (i, raw) in text.lines().enumerate() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
         }
+        let (key, value) = line
+            .split_once('=')
+            .ok_or_else(|| format!("line {}: expected 'key = value', got {line:?}", i + 1))?;
+        let key = key.trim().to_string();
+        let value = value.trim().to_string();
+        if key.is_empty() {
+            return Err(format!("line {}: empty key", i + 1));
+        }
+        if !valid_key(&key) {
+            return Err(format!("line {}: invalid key {key:?}", i + 1));
+        }
+        if value.is_empty() {
+            return Err(format!("line {}: empty value for {key}", i + 1));
+        }
+        out.push(SysctlEntry { key, value });
+    }
+    Ok(out)
+}
+
+/// sysctl keys are dotted paths of [a-zA-Z0-9_] segments.
+pub fn valid_key(key: &str) -> bool {
+    !key.is_empty()
+        && key.len() <= 255
+        && key.split('.').all(|seg| {
+            !seg.is_empty() && seg.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        })
+}
+
+/// Render entries back to conf text.
+pub fn render_conf(entries: &[SysctlEntry]) -> String {
+    let mut out = String::from("# SigmaOS sysctl drop-in\n# Managed by sigmaos-systemd-sysctl.\n");
+    for e in entries {
+        out.push_str(&format!("{} = {}\n", e.key, e.value));
+    }
+    out
+}
+
+/// Persistent store for one sysctl conf file.
+pub struct SysctlStore {
+    path: PathBuf,
+}
+
+impl SysctlStore {
+    pub fn new(path: impl Into<PathBuf>) -> Self {
+        Self { path: path.into() }
+    }
+
+    /// Default managed drop-in (env-overridable).
+    pub fn system() -> Self {
+        let path = std::env::var("SIGMAOS_SYSCTL_CONF")
+            .unwrap_or_else(|_| "/etc/sysctl.d/99-sigmaos.conf".into());
+        Self::new(path)
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn read(&self) -> io::Result<String> {
+        match fs::read_to_string(&self.path) {
+            Ok(s) => Ok(s),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(String::new()),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// All entries in the file; last occurrence of a key wins for `get`.
+    pub fn entries(&self) -> Result<Vec<SysctlEntry>, String> {
+        parse_conf(&self.read().map_err(|e| e.to_string())?)
+    }
+
+    /// Effective value of a key (last wins, like sysctl).
+    pub fn get(&self, key: &str) -> Result<Option<String>, String> {
+        Ok(self
+            .entries()?
+            .into_iter()
+            .rev()
+            .find(|e| e.key == key)
+            .map(|e| e.value))
+    }
+
+    /// Set a key, replacing existing lines for it (or appending).
+    /// Preserves unrelated entries and writes atomically.
+    pub fn set(&self, key: &str, value: &str) -> Result<(), String> {
+        if !valid_key(key) {
+            return Err(format!("invalid sysctl key {key:?}"));
+        }
+        if value.trim().is_empty() {
+            return Err("empty value".into());
+        }
+        let entries = self.entries()?;
+        let mut out: Vec<SysctlEntry> = entries.into_iter().filter(|e| e.key != key).collect();
+        out.push(SysctlEntry {
+            key: key.to_string(),
+            value: value.trim().to_string(),
+        });
+        self.write(&out)
+    }
+
+    /// Remove a key's lines. Returns true if anything was removed.
+    pub fn unset(&self, key: &str) -> Result<bool, String> {
+        let entries = self.entries()?;
+        let before = entries.len();
+        let kept: Vec<SysctlEntry> = entries.into_iter().filter(|e| e.key != key).collect();
+        if kept.len() == before {
+            return Ok(false);
+        }
+        self.write(&kept)?;
+        Ok(true)
+    }
+
+    fn write(&self, entries: &[SysctlEntry]) -> Result<(), String> {
+        if let Some(parent) = self.path.parent() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let tmp = self.path.with_extension("conf.tmp");
+        fs::write(&tmp, render_conf(entries)).map_err(|e| e.to_string())?;
+        #[cfg(unix)]
+        if let Ok(meta) = fs::metadata(&self.path) {
+            let _ = fs::set_permissions(&tmp, meta.permissions());
+        }
+        fs::rename(&tmp, &self.path).map_err(|e| e.to_string())
     }
 }
 
-impl std::error::Error for SystemdSysctlError {}
-
-pub struct SystemdSysctl {
-    pub name: String,
-    sysctls: BTreeMap<String, Sysctl>,
-    events: BTreeMap<String, Event>,
+/// sysctl binary path (env-overridable).
+pub fn sysctl_bin() -> PathBuf {
+    std::env::var("SIGMAOS_SYSCTL")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("/usr/sbin/sysctl"))
 }
 
-impl SystemdSysctl {
-    pub fn new(name: impl Into<String>) -> Self {
-        Self {
-            name: name.into(),
-            sysctls: BTreeMap::new(),
-            events: BTreeMap::new(),
-        }
+/// Current runtime value of a key via `sysctl -n`.
+pub fn runtime_get(key: &str) -> Result<String, String> {
+    let out = Command::new(sysctl_bin())
+        .args(["-n", key])
+        .output()
+        .map_err(|e| format!("cannot run sysctl: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "sysctl -n {key}: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
     }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
 
-    pub fn add_sysctl(&mut self, item: Sysctl) -> Result<(), SystemdSysctlError> {
-        if item.name.trim().is_empty() {
-            return Err(SystemdSysctlError::EmptySysctlName);
+/// Apply a conf file via `sysctl -p FILE` (real kernel write; needs
+/// privilege for most keys).
+pub fn apply_file(path: &Path) -> Result<(), String> {
+    let out = Command::new(sysctl_bin())
+        .arg("-p")
+        .arg(path)
+        .output()
+        .map_err(|e| format!("cannot run sysctl: {e}"))?;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if out.status.success() {
+        // sysctl prints "key = value" lines on stdout; surface them.
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        if !stdout.is_empty() {
+            eprint!("{stdout}");
         }
-        let id = item.id.clone();
-        if self.sysctls.contains_key(&id) {
-            return Err(SystemdSysctlError::DuplicateSysctl(id.clone()));
-        }
-        self.sysctls.insert(id, item);
         Ok(())
+    } else {
+        Err(format!("sysctl -p {}: {}", path.display(), stderr.trim()))
     }
+}
 
-    pub fn sysctl_count(&self) -> usize {
-        self.sysctls.len()
-    }
-
-    pub fn get_sysctl(&self, id: &str) -> Option<&Sysctl> {
-        self.sysctls.get(id)
-    }
-
-    pub fn add_event(&mut self, event: Event) -> Result<(), SystemdSysctlError> {
-        if event.subject.trim().is_empty() {
-            return Err(SystemdSysctlError::EmptyEventSubject);
-        }
-        self.events.insert(event.id.clone(), event);
+/// Apply all drop-ins via `sysctl --system` (systemd-sysctl order).
+pub fn apply_system() -> Result<(), String> {
+    let out = Command::new(sysctl_bin())
+        .arg("--system")
+        .output()
+        .map_err(|e| format!("cannot run sysctl: {e}"))?;
+    if out.status.success() {
         Ok(())
+    } else {
+        Err(format!(
+            "sysctl --system: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ))
     }
+}
 
-    pub fn event_count(&self) -> usize {
-        self.events.len()
+/// Flatten entries to key->value (last wins) for diffing.
+pub fn effective_map(entries: &[SysctlEntry]) -> BTreeMap<&str, &str> {
+    let mut m = BTreeMap::new();
+    for e in entries {
+        m.insert(e.key.as_str(), e.value.as_str());
     }
-
-    pub fn get_event(&self, id: &str) -> Option<&Event> {
-        self.events.get(id)
-    }
-    /// Iterate all items in deterministic (id-sorted) order.
-    pub fn sysctls(&self) -> impl Iterator<Item = &Sysctl> {
-        self.sysctls.values()
-    }
-
-    /// Iterate all events in deterministic (id-sorted) order.
-    pub fn events(&self) -> impl Iterator<Item = &Event> {
-        self.events.values()
-    }
-
-    /// Persist items and events to `path` in a tab-separated text format.
-    /// Field tabs/newlines are flattened to spaces on write.
-    pub fn save_to(&self, path: &std::path::Path) -> std::io::Result<()> {
-        let flat = |s: &str| s.replace(['\t', '\n', '\r'], " ");
-        let mut out = String::new();
-        for it in self.sysctls.values() {
-            out.push_str(&format!(
-                "M\t{}\t{}\t{}\t{}\n",
-                flat(&it.id),
-                flat(&it.name),
-                flat(&it.kind),
-                flat(&it.detail)
-            ));
-        }
-        for e in self.events.values() {
-            out.push_str(&format!(
-                "E\t{}\t{}\t{}\t{}\n",
-                flat(&e.id),
-                flat(&e.subject),
-                flat(&e.detail),
-                e.timestamp
-            ));
-        }
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(path, out)
-    }
-
-    /// Load items and events previously written by `save_to`.
-    /// Missing files yield an empty store; malformed lines are rejected.
-    pub fn load_from(path: &std::path::Path) -> Result<Self, SystemdSysctlError> {
-        let mut store = Self::new("default");
-        let text = match std::fs::read_to_string(path) {
-            Ok(t) => t,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(store),
-            Err(e) => return Err(SystemdSysctlError::Io(e)),
-        };
-        for (lineno, line) in text.lines().enumerate() {
-            let bad = || SystemdSysctlError::CorruptLine(lineno + 1);
-            let fields: Vec<&str> = line.split('\t').collect();
-            match fields.as_slice() {
-                ["M", id, name, kind, detail] => {
-                    store
-                        .add_sysctl(Sysctl {
-                            id: (*id).into(),
-                            name: (*name).into(),
-                            kind: (*kind).into(),
-                            detail: (*detail).into(),
-                        })
-                        .map_err(|_| bad())?;
-                }
-                ["E", id, subject, detail, ts] => {
-                    let timestamp = ts.parse::<u64>().map_err(|_| bad())?;
-                    store
-                        .add_event(Event {
-                            id: (*id).into(),
-                            subject: (*subject).into(),
-                            detail: (*detail).into(),
-                            timestamp,
-                        })
-                        .map_err(|_| bad())?;
-                }
-                _ => return Err(bad()),
-            }
-        }
-        Ok(store)
-    }
+    m
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn sample_sysctl(id: &str, name: &str) -> Sysctl {
-        Sysctl {
-            id: id.into(),
-            name: name.into(),
-            kind: "default".into(),
-            detail: String::new(),
-        }
+    #[test]
+    fn parse_basic() {
+        let text =
+            "# comment\nnet.ipv4.ip_forward = 1\nkernel.hostname=sigmaos\n\n; also comment\n";
+        let entries = parse_conf(text).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].key, "net.ipv4.ip_forward");
+        assert_eq!(entries[0].value, "1");
+        assert_eq!(entries[1].value, "sigmaos");
     }
 
     #[test]
-    fn test_create() {
-        let m = SystemdSysctl::new("SystemdSysctl");
-        assert_eq!(m.name, "SystemdSysctl");
-        assert_eq!(m.sysctl_count(), 0);
-        assert_eq!(m.event_count(), 0);
+    fn parse_rejects_bad_lines() {
+        assert!(parse_conf("no equals here").is_err());
+        assert!(parse_conf("= value").is_err());
+        assert!(parse_conf("key =").is_err());
+        assert!(parse_conf("bad key! = 1").is_err());
+        assert!(parse_conf("single.segment_ok = x").is_ok());
     }
 
     #[test]
-    fn test_add_sysctl() {
-        let mut m = SystemdSysctl::new("SystemdSysctl");
-        m.add_sysctl(sample_sysctl("a1", "Alpha")).unwrap();
-        assert_eq!(m.sysctl_count(), 1);
-        assert!(m.get_sysctl("a1").is_some());
+    fn store_set_get_unset() {
+        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "ssys-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let store = SysctlStore::new(dir.join("99-test.conf"));
+        store.set("net.ipv4.ip_forward", "1").unwrap();
+        store.set("kernel.printk", "3 4 1 3").unwrap();
+        assert_eq!(
+            store.get("net.ipv4.ip_forward").unwrap().as_deref(),
+            Some("1")
+        );
+        // Replace, not duplicate.
+        store.set("net.ipv4.ip_forward", "0").unwrap();
+        let entries = store.entries().unwrap();
+        assert_eq!(
+            entries
+                .iter()
+                .filter(|e| e.key == "net.ipv4.ip_forward")
+                .count(),
+            1
+        );
+        assert!(store.unset("kernel.printk").unwrap());
+        assert!(!store.unset("kernel.printk").unwrap());
+        assert!(store.get("kernel.printk").unwrap().is_none());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn test_empty_name_rejected() {
-        let mut m = SystemdSysctl::new("SystemdSysctl");
-        assert!(m.add_sysctl(sample_sysctl("x", "   ")).is_err());
-    }
-
-    #[test]
-    fn test_duplicate_rejected() {
-        let mut m = SystemdSysctl::new("SystemdSysctl");
-        m.add_sysctl(sample_sysctl("x", "One")).unwrap();
-        assert!(m.add_sysctl(sample_sysctl("x", "Two")).is_err());
-    }
-
-    #[test]
-    fn test_event_validation() {
-        let mut m = SystemdSysctl::new("SystemdSysctl");
-        let bad = Event {
-            id: "e1".into(),
-            subject: "".into(),
-            detail: String::new(),
-            timestamp: 0,
-        };
-        assert!(m.add_event(bad).is_err());
-        let good = Event {
-            id: "e1".into(),
-            subject: "boot".into(),
-            detail: String::new(),
-            timestamp: 1,
-        };
-        m.add_event(good).unwrap();
-        assert_eq!(m.event_count(), 1);
+    fn store_rejects_bad_key() {
+        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "ssys-bad-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let store = SysctlStore::new(dir.join("c.conf"));
+        assert!(store.set("bad key!", "1").is_err());
+        assert!(store.set("ok.key", "  ").is_err());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

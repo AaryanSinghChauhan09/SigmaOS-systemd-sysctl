@@ -1,20 +1,18 @@
-//! SigmaOS-systemd-sysctl — CLI over the persistent sysctl store.
+//! SigmaOS-systemd-sysctl CLI — sysctl drop-in management.
 //!
-//! Commands:
-//!   sysctl add <id> <name> [kind] [detail]
-//!   sysctl list
-//!   event add <id> <subject> [detail] [timestamp]
-//!   event list
-//!   stats
+//!   sysctl-conf list [file]             Entries in the conf file
+//!   sysctl-conf get <key> [file]        Configured value
+//!   sysctl-conf runtime <key>           Live kernel value (sysctl -n)
+//!   sysctl-conf set <key> <value> [--file F]
+//!   sysctl-conf unset <key> [--file F]
+//!   sysctl-conf apply [--file F|--system]   sysctl -p / --system
+//!   sysctl-conf check [file]            Syntax-validate the file
 //!
-//! Store location: `--store PATH`, `$SIGMAOS_SYSTEMD_SYSCTL_STORE`, else
-//! `$XDG_STATE_HOME/sigmaos/systemd-sysctl.db`.
+//! Default file: /etc/sysctl.d/99-sigmaos.conf or $SIGMAOS_SYSCTL_CONF.
 
-use std::path::PathBuf;
 use std::process::ExitCode;
-use std::time::{SystemTime, UNIX_EPOCH};
 
-use systemd_sysctl::{Event, Sysctl, SystemdSysctl};
+use systemd_sysctl::{apply_file, apply_system, parse_conf, runtime_get, SysctlStore};
 
 fn fail(msg: impl std::fmt::Display) -> ExitCode {
     eprintln!("sigmaos-systemd-sysctl: {msg}");
@@ -23,142 +21,165 @@ fn fail(msg: impl std::fmt::Display) -> ExitCode {
 
 fn usage() -> ! {
     eprintln!(
-        "usage: sigmaos-systemd-sysctl [--store PATH] <command>\n\
+        "usage: sigmaos-systemd-sysctl <command>\n\
          \n\
          commands:\n\
-         \x20 sysctl add <id> <name> [kind] [detail]\n\
-         \x20 sysctl list\n\
-         \x20 event add <id> <subject> [detail] [timestamp]\n\
-         \x20 event list\n\
-         \x20 stats"
+         \x20 list [file]\n\
+         \x20 get <key> [file]\n\
+         \x20 runtime <key>\n\
+         \x20 set <key> <value> [--file F]\n\
+         \x20 unset <key> [--file F]\n\
+         \x20 apply [--file F|--system]\n\
+         \x20 check [file]"
     );
     std::process::exit(2);
 }
 
-fn store_path(args: &[String]) -> Result<(PathBuf, Vec<String>), ExitCode> {
-    let mut path = std::env::var("SIGMAOS_SYSTEMD_SYSCTL_STORE")
-        .map(PathBuf::from)
-        .ok()
-        .or_else(|| {
-            std::env::var("XDG_STATE_HOME")
-                .ok()
-                .map(|d| PathBuf::from(d).join("sigmaos/systemd-sysctl.db"))
-        })
-        .or_else(|| {
-            std::env::var("HOME")
-                .ok()
-                .map(|h| PathBuf::from(h).join(".local/state/sigmaos/systemd-sysctl.db"))
-        })
-        .unwrap_or_else(|| PathBuf::from("systemd-sysctl.db"));
-    let mut rest = Vec::new();
+/// Store from `--file F` if present, else `positional` file arg, else
+/// the system default.
+fn store_for(args: &[String], positional: Option<&String>) -> SysctlStore {
     let mut it = args.iter();
     while let Some(a) = it.next() {
-        if a == "--store" {
-            match it.next() {
-                Some(p) => path = PathBuf::from(p),
-                None => return Err(fail("--store requires a path")),
+        if a == "--file" || a == "-f" {
+            if let Some(v) = it.next() {
+                return SysctlStore::new(v.as_str());
             }
-        } else {
-            rest.push(a.clone());
         }
     }
-    Ok((path, rest))
-}
-
-fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+    positional
+        .filter(|p| !p.starts_with('-'))
+        .map(|p| SysctlStore::new(p.as_str()))
+        .unwrap_or_else(SysctlStore::system)
 }
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.iter().any(|a| a == "--help" || a == "-h") {
+    if args.is_empty() || args[0] == "-h" || args[0] == "--help" {
         usage();
     }
-    let (path, rest) = match store_path(&args) {
-        Ok(v) => v,
-        Err(code) => return code,
-    };
-    let mut store = match SystemdSysctl::load_from(&path) {
-        Ok(s) => s,
-        Err(e) => return fail(format!("cannot load {}: {e}", path.display())),
-    };
-    let (cmd, rest) = match rest.split_first() {
-        Some((c, sub)) => (c.as_str(), sub),
-        None => usage(),
-    };
-
-    let mut dirty = false;
-    match cmd {
-        "sysctl" => match rest.first().map(String::as_str) {
-            Some("add") => {
-                let (id, name) = match (rest.get(1), rest.get(2)) {
-                    (Some(i), Some(n)) => (i.clone(), n.clone()),
-                    _ => usage(),
-                };
-                let kind = rest.get(3).cloned().unwrap_or_else(|| "default".into());
-                let detail = rest.get(4).cloned().unwrap_or_default();
-                match store.add_sysctl(Sysctl {
-                    id,
-                    name,
-                    kind,
-                    detail,
-                }) {
-                    Ok(()) => dirty = true,
-                    Err(e) => return fail(e),
+    match args[0].as_str() {
+        "list" => {
+            let store = store_for(&args[1..], args.get(1));
+            match store.entries() {
+                Ok(entries) => {
+                    for e in &entries {
+                        println!("{} = {}", e.key, e.value);
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => fail(e),
+            }
+        }
+        "get" => {
+            let Some(key) = args.get(1) else {
+                return fail("usage: get <key> [file]");
+            };
+            let store = store_for(&args[2..], args.get(2));
+            match store.get(key) {
+                Ok(Some(v)) => {
+                    println!("{v}");
+                    ExitCode::SUCCESS
+                }
+                Ok(None) => fail(format!("{key}: not set in {}", store.path().display())),
+                Err(e) => fail(e),
+            }
+        }
+        "runtime" => {
+            let Some(key) = args.get(1) else {
+                return fail("usage: runtime <key>");
+            };
+            match runtime_get(key) {
+                Ok(v) => {
+                    println!("{v}");
+                    ExitCode::SUCCESS
+                }
+                Err(e) => fail(e),
+            }
+        }
+        "set" => {
+            let Some(key) = args.get(1) else {
+                return fail("usage: set <key> <value> [--file F]");
+            };
+            // Value = args[2] unless it looks like a flag; join remaining
+            // non-flag args so `set kernel.hostname my host` is rejected
+            // cleanly (values with spaces need quoting anyway).
+            let mut value_parts: Vec<&str> = Vec::new();
+            let mut it = args[2..].iter();
+            while let Some(a) = it.next() {
+                if a.starts_with("--") {
+                    // skip flag and its value
+                    let _ = it.next();
+                } else {
+                    value_parts.push(a);
                 }
             }
-            Some("list") => {
-                for it in store.sysctls() {
-                    println!("{}\t{}\t{}\t{}", it.id, it.name, it.kind, it.detail);
+            if value_parts.is_empty() {
+                return fail("set requires a value");
+            }
+            if value_parts.len() > 1 {
+                return fail("value must be a single argument (quote it if it contains spaces)");
+            }
+            let store = store_for(&args[2..], None);
+            match store.set(key, value_parts[0]) {
+                Ok(()) => {
+                    println!("{key} = {}", value_parts[0]);
+                    ExitCode::SUCCESS
+                }
+                Err(e) => fail(e),
+            }
+        }
+        "unset" => {
+            let Some(key) = args.get(1) else {
+                return fail("usage: unset <key> [--file F]");
+            };
+            let store = store_for(&args[2..], None);
+            match store.unset(key) {
+                Ok(true) => {
+                    println!("{key} removed");
+                    ExitCode::SUCCESS
+                }
+                Ok(false) => fail(format!("{key}: not set")),
+                Err(e) => fail(e),
+            }
+        }
+        "apply" => {
+            if args.iter().any(|a| a == "--system") {
+                match apply_system() {
+                    Ok(()) => {
+                        println!("sysctl --system applied");
+                        ExitCode::SUCCESS
+                    }
+                    Err(e) => fail(e),
+                }
+            } else {
+                let store = store_for(&args[1..], None);
+                match apply_file(store.path()) {
+                    Ok(()) => ExitCode::SUCCESS,
+                    Err(e) => fail(e),
                 }
             }
-            _ => usage(),
-        },
-        "event" => match rest.first().map(String::as_str) {
-            Some("add") => {
-                let (id, subject) = match (rest.get(1), rest.get(2)) {
-                    (Some(i), Some(s)) => (i.clone(), s.clone()),
-                    _ => usage(),
-                };
-                let detail = rest.get(3).cloned().unwrap_or_default();
-                let timestamp = match rest.get(4) {
-                    Some(t) => match t.parse::<u64>() {
-                        Ok(v) => v,
-                        Err(_) => return fail(format!("invalid timestamp: {t}")),
-                    },
-                    None => now(),
-                };
-                match store.add_event(Event {
-                    id,
-                    subject,
-                    detail,
-                    timestamp,
-                }) {
-                    Ok(()) => dirty = true,
-                    Err(e) => return fail(e),
+        }
+        "check" => {
+            let store = store_for(&args[1..], args.get(1));
+            match std::fs::read_to_string(store.path()) {
+                Ok(text) => match parse_conf(&text) {
+                    Ok(entries) => {
+                        println!(
+                            "{}: {} entries, syntax ok",
+                            store.path().display(),
+                            entries.len()
+                        );
+                        ExitCode::SUCCESS
+                    }
+                    Err(e) => fail(format!("{}: {e}", store.path().display())),
+                },
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    println!("{}: (empty)", store.path().display());
+                    ExitCode::SUCCESS
                 }
+                Err(e) => fail(e),
             }
-            Some("list") => {
-                for e in store.events() {
-                    println!("{}\t{}\t{}\t{}", e.id, e.subject, e.timestamp, e.detail);
-                }
-            }
-            _ => usage(),
-        },
-        "stats" => {
-            println!("sysctls: {}", store.sysctl_count());
-            println!("events: {}", store.event_count());
         }
         _ => usage(),
     }
-
-    if dirty {
-        if let Err(e) = store.save_to(&path) {
-            return fail(format!("cannot save {}: {e}", path.display()));
-        }
-    }
-    ExitCode::SUCCESS
 }

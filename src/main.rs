@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! SigmaOS-systemd-sysctl CLI — sysctl drop-in management.
 //!
 //!   sysctl-conf list [file]             Entries in the conf file

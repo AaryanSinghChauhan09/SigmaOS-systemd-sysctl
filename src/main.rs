@@ -20,9 +20,7 @@ fn fail(msg: impl std::fmt::Display) -> ExitCode {
     ExitCode::FAILURE
 }
 
-fn usage() -> ! {
-    eprintln!(
-        "usage: sigmaos-systemd-sysctl <command>\n\
+const USAGE: &str = "usage: sigmaos-systemd-sysctl <command>\n\
          \n\
          commands:\n\
          \x20 list [file]\n\
@@ -31,9 +29,16 @@ fn usage() -> ! {
          \x20 set <key> <value> [--file F]\n\
          \x20 unset <key> [--file F]\n\
          \x20 apply [--file F|--system]\n\
-         \x20 check [file]"
-    );
+         \x20 check [file]";
+
+fn usage() -> ! {
+    eprintln!("{USAGE}");
     std::process::exit(2);
+}
+
+fn help() -> ! {
+    println!("{USAGE}");
+    std::process::exit(0);
 }
 
 /// Store from `--file F` if present, else `positional` file arg, else
@@ -56,7 +61,7 @@ fn store_for(args: &[String], positional: Option<&String>) -> SysctlStore {
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() || args[0] == "-h" || args[0] == "--help" {
-        usage();
+        help();
     }
     match args[0].as_str() {
         "list" => {

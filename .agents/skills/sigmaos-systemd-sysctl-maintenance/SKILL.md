@@ -1,6 +1,6 @@
 ---
 name: sigmaos-systemd-sysctl-maintenance
-description: Maintain SigmaOS-systemd-sysctl (system): systemd sysctl
+description: "Maintain SigmaOS-systemd-sysctl (system): systemd sysctl"
 ---
 
 # SigmaOS-systemd-sysctl Maintenance & Parity Skill

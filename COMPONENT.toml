@@ -3,7 +3,7 @@ name = "SigmaOS-systemd-sysctl"
 tier = 2
 stability = "beta"
 language = "rust"
-description = "systemd sysctl"
+description = "SigmaOS-systemd-sysctl — Init System component for SigmaOS."
 upstream = []
 
 [contract]

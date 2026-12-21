@@ -4,7 +4,7 @@ systemd sysctl
 
 ## Overview
 
-`SigmaOS-systemd-sysctl` is a SigmaOS component repository. It follows the fleet-wide
+`SigmaOS-systemd-sysctl` — sysctl.conf / sysctl.d management. It follows the fleet-wide
 engineering principles: single responsibility, fail-fast errors, secure
 defaults, AAA-tested code, and SigmaOS identity only.
 

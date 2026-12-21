@@ -7,7 +7,7 @@ description = "sysctl.conf / sysctl.d management"
 upstream = []
 
 [contract]
-provides = ["component"]
+provides = ["sigmaos-systemd-sysctl"]
 depends_on = []
 
 [maturity]

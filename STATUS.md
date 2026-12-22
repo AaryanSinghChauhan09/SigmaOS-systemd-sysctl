@@ -4,7 +4,7 @@
 
 ## 1. Current Working Status
 
-- **Description:** systemd sysctl
+- **Description:** sysctl.conf / sysctl.d management
 - **Working State:** **Implemented & Tested**
 - **Component Metadata:** Name `SigmaOS-systemd-sysctl` · Version `0.1.0` · Kind `init_system` · Category `Init System`
 - **Declared Maturity:** `Implemented` | **Active Registry (`COMPONENTS-ACTIVE.toml`):** No

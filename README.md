@@ -1,6 +1,6 @@
 # SigmaOS-systemd-sysctl
 
-- **Description:** SigmaOS-systemd-sysctl — Init System component for SigmaOS.
+- **Description:** sysctl.conf / sysctl.d management
 - **Language:** rust · **Maturity:** Implemented
 - **Implementation:** Rust crate — 2 source file(s), ~485 non-empty LOC
 - **Tests:** `tests/` present

@@ -4,7 +4,7 @@ systemd sysctl
 
 ## Component contract
 
-- **Provides:** component
+- **Provides:** `sigmaos-systemd-sysctl`
 - **Maturity:** Implemented
 - **Language:** rust
 

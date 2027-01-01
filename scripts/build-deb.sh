@@ -89,7 +89,7 @@ Section: utils
 Priority: optional
 Depends: libc6
 Description: sysctl.conf / sysctl.d management
- sysctl.conf / sysctl.d management
+ SigmaOS component: sysctl.conf / sysctl.d management
 CTL
 
 PKG_DESC="$(sed -n 's/^Description: //p' "${STAGE}/DEBIAN/control" | head -1)"

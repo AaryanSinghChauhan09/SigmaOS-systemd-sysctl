@@ -1,6 +1,7 @@
 ## SigmaOS-systemd-sysctl
 
 - [Home](Home.md)
+- [Development-Plan](Development-Plan.md) — SigmaOS-systemd-sysctl — Development Plan
 - [Regression-matrix](Regression-matrix.md) — SigmaOS-SigmaOS-systemd-sysctl — Regression Matrix
 - [SIGMAOS-SYSTEMD-SYSCTL_Wiki](SIGMAOS-SYSTEMD-SYSCTL_Wiki.md) — SigmaOS-SigmaOS-systemd-sysctl Component Wiki
 - [systemd-sysctl_Wiki](systemd-sysctl_Wiki.md) — SigmaOS-systemd-sysctl Component Wiki
